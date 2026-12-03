@@ -19,6 +19,16 @@ const PREPARED_PARENT = path.win32.join(
   fsSync.realpathSync.native(os.tmpdir()),
   "mineclient-bridge-self-test-runs"
 );
+const PARENTS_TEST_BASE = path.win32.join(
+  fsSync.realpathSync.native(os.tmpdir()),
+  "mineclient-bridge-self-test-parents"
+);
+const DEFAULT_PREPARED_PARENT = path.win32.join(
+  fsSync.realpathSync.native(os.tmpdir()),
+  "mineclient-bridge-runs"
+);
+const PARENT_VARIABLE = "MINECLIENT_BRIDGE_PREPARED_ROOT_PARENT";
+const PARENTS_VARIABLE = "MINECLIENT_BRIDGE_PREPARED_ROOT_PARENTS";
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
   "base64"
@@ -30,11 +40,14 @@ const INPUT_ISOLATION = {
   native_callback_registration_blocks: 2
 };
 let lastClientStderr = "";
+let startupProbeCount = 0;
 
 if (process.argv[2] === "--fixture-bridge") {
   await runFixtureBridge(process.argv[3]);
 } else if (process.argv[2] === "--zip64-directory-only") {
   await runZip64DirectoryTests();
+} else if (process.argv[2] === "--prepared-root-parents-only") {
+  await runPreparedRootParentTests();
 } else {
   await runSelfTest();
 }
@@ -97,6 +110,7 @@ async function runSelfTest() {
       NODE_ENV: "test",
       MINECLIENT_BRIDGE_TEST_NAMESPACE: namespace,
       MINECLIENT_BRIDGE_PREPARED_ROOT_PARENT: PREPARED_PARENT,
+      MINECLIENT_BRIDGE_PREPARED_ROOT_PARENTS: undefined,
       MINECLIENT_BRIDGE_TEST_LAUNCH_TIMEOUT_MS: "15000",
       MINECLIENT_BRIDGE_TEST_POLL_INTERVAL_MS: "50"
     });
@@ -631,6 +645,266 @@ async function runSelfTest() {
     }
     await safeRemoveTree(stateRoot, HERE, "self-test-");
   }
+  await runPreparedRootParentTests();
+}
+
+async function runPreparedRootParentTests() {
+  const suffix = `${process.pid}-${Date.now().toString(36)}`;
+  const runBase = path.join(PARENTS_TEST_BASE, `mineclient-parents-${suffix}`);
+  const first = path.join(runBase, "first");
+  const second = path.join(runBase, "second");
+  const outside = path.join(runBase, "outside");
+  const absent = path.join(runBase, "absent");
+  const slots = Array.from({ length: 9 }, (_, index) => path.join(runBase, `slot-${index + 1}`));
+  const listedMessage = (parents) =>
+    `prepared_root must resolve below one of the configured prepared-root parents: ${parents.join("; ")}`;
+  const clients = [];
+  const namespaces = [];
+  const openPids = new Set();
+  const cases = [];
+  const failures = [];
+  let fixtureCount = 0;
+
+  async function check(name, body) {
+    try {
+      await body();
+      cases.push(name);
+    } catch (error) {
+      failures.push(`${name}: ${error?.stack ?? error}`);
+    }
+  }
+  async function withClient(label, environment, body) {
+    const namespace = `self-test-${label}-${suffix}`;
+    namespaces.push(namespace);
+    const client = createMcpClient({
+      NODE_ENV: "test",
+      MINECLIENT_BRIDGE_TEST_NAMESPACE: namespace,
+      [PARENT_VARIABLE]: undefined,
+      [PARENTS_VARIABLE]: undefined,
+      MINECLIENT_BRIDGE_TEST_LAUNCH_TIMEOUT_MS: "15000",
+      MINECLIENT_BRIDGE_TEST_POLL_INTERVAL_MS: "50",
+      ...environment
+    });
+    clients.push(client);
+    try {
+      const initialized = await client.request("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "mineclient-bridge-self-test", version: "prepared-root-parents" }
+      });
+      assert.equal(initialized.result.serverInfo.name, "mineclient-bridge");
+      await body(client);
+    } finally {
+      await client.end().catch(() => client.kill());
+    }
+  }
+  async function preparedFixture(parent, label, mismatchRoot = false) {
+    const runId = `mineclient-${label}-${++fixtureCount}-${suffix}`;
+    const root = path.join(parent, runId);
+    await createPreparedFixture(root, runId, `FixtureDesktop-${runId}`, mismatchRoot);
+    return { runId, root };
+  }
+  async function launchError(client, preparedRoot) {
+    const result = await client.callTool("minecraft_client_launch", {
+      run_id: path.win32.basename(preparedRoot),
+      prepared_root: preparedRoot
+    });
+    assert.equal(result.isError, true, `launch of ${preparedRoot} should be refused`);
+    return result.content.find((block) => block.type === "text")?.text ?? "";
+  }
+  // A preflight naming another root is refused only after every prepared-root parent check has passed.
+  async function expectParentChecksPass(client, parent, label) {
+    const { root } = await preparedFixture(parent, label, true);
+    assert.match(await launchError(client, root), /final-preflight\.json run_id, root, and desktop must exactly match/);
+    assert.equal(await exists(path.join(root, "game", "config", "mineclient-bridge.json")), false);
+  }
+  async function launchAndClose(client, parent, label) {
+    const { runId, root } = await preparedFixture(parent, label);
+    const result = await client.callTool("minecraft_client_launch", { run_id: runId, prepared_root: root }, 20_000);
+    const pids = [];
+    const pidFile = path.join(root, "fixture-child-pid.txt");
+    if (await exists(pidFile)) {
+      pids.push(Number.parseInt((await fs.readFile(pidFile, "utf8")).trim(), 10));
+    }
+    const launched = textPayload(result);
+    pids.push(launched.process_id);
+    pids.forEach((pid) => openPids.add(pid));
+    assert.equal(launched.readiness, "ready");
+    assert.equal(launched.run_id, runId);
+    assert.equal(launched.desktop_name, `FixtureDesktop-${runId}`);
+    assert.equal(launched.runtime_root, path.join(root, "game"));
+    assert.equal(launched.evidence_root, path.join(root, "game", "captures"));
+    const status = textPayload(await client.callTool("minecraft_client_status", { run_id: runId }));
+    assert.equal(status.bridge.run_id, runId);
+    assert.equal(textPayload(await client.callTool("minecraft_client_close", { run_id: runId }, 20_000)).closed, true);
+    assert.equal(await processIsAlive(launched.process_id), false);
+    pids.forEach((pid) => openPids.delete(pid));
+  }
+
+  try {
+    await Promise.all([first, second, outside].map((directory) => fs.mkdir(directory, { recursive: true })));
+
+    await check("launch tool describes the configured prepared-root parents", () =>
+      withClient("parents-tools", { [PARENTS_VARIABLE]: `${first};${second}` }, async (client) => {
+        const listed = await client.request("tools/list", {});
+        const launchTool = listed.result.tools.find((tool) => tool.name === "minecraft_client_launch");
+        assert.equal(launchTool.inputSchema.properties.prepared_root.description,
+          "Absolute prepared root below one of the configured prepared-root parents.");
+      }));
+
+    await check("(a) a root under the second configured parent launches to readiness and closes", () =>
+      withClient("parents-second", { [PARENTS_VARIABLE]: `${first};${second}` }, (client) =>
+        launchAndClose(client, second, "second")));
+
+    await check("(b) roots outside every configured parent are refused with the parent list", () =>
+      withClient("parents-outside", { [PARENTS_VARIABLE]: `${first};${second}` }, async (client) => {
+        const outsider = await preparedFixture(outside, "outside");
+        const otherDrive = first.toUpperCase().startsWith("Z:") ? "Y:" : "Z:";
+        for (const preparedRoot of [
+          outsider.root,
+          path.join(`${second}-twin`, `mineclient-twin-${suffix}`),
+          path.win32.join(`${otherDrive}\\`, "mineclient-bridge-parents", `mineclient-drive-${suffix}`),
+          second
+        ]) {
+          assert.equal(await launchError(client, preparedRoot), listedMessage([first, second]));
+        }
+        assert.equal(await exists(path.join(outsider.root, "fixture-launch-started.txt")), false);
+        assert.equal(await exists(path.join(outsider.root, "game", "config", "mineclient-bridge.json")), false);
+      }));
+
+    await check("(c) singular-only configuration keeps the 1.1.8 refusal message", () =>
+      withClient("parents-singular", { [PARENT_VARIABLE]: first }, async (client) => {
+        await expectParentChecksPass(client, first, "singular");
+        const { root } = await preparedFixture(second, "singular-outside");
+        assert.equal(await launchError(client, root), `prepared_root must resolve below ${first}`);
+      }));
+
+    await check("the default parent applies when neither variable is set", () =>
+      withClient("parents-default", {}, async (client) => {
+        assert.equal(await launchError(client, path.join(first, `mineclient-default-${suffix}`)),
+          `prepared_root must resolve below ${DEFAULT_PREPARED_PARENT}`);
+      }));
+
+    await check("(e) a configured but missing parent does not block a root under another parent", () =>
+      withClient("parents-absent", { [PARENTS_VARIABLE]: `${absent};${first}` }, async (client) => {
+        await launchAndClose(client, first, "beside-absent");
+        const text = await launchError(client, path.join(absent, `mineclient-absent-${suffix}`));
+        assert.match(text, /ENOENT/);
+        assert(text.includes(absent), `the refusal must name the missing matched parent: ${text}`);
+        assert.equal(await exists(absent), false);
+      }));
+
+    await check("the singular parent joins the list", () =>
+      withClient("parents-merged", { [PARENTS_VARIABLE]: first, [PARENT_VARIABLE]: second }, async (client) => {
+        await expectParentChecksPass(client, second, "merged-singular");
+        await expectParentChecksPass(client, first, "merged-list");
+        assert.equal(await launchError(client, path.join(outside, `mineclient-merged-${suffix}`)),
+          listedMessage([first, second]));
+      }));
+
+    await check("a singular parent named in the list is used once", () =>
+      withClient("parents-dedupe", {
+        [PARENTS_VARIABLE]: `${first};${second}`,
+        [PARENT_VARIABLE]: first.toUpperCase()
+      }, async (client) => {
+        await expectParentChecksPass(client, first, "dedupe");
+        assert.equal(await launchError(client, path.join(outside, `mineclient-dedupe-${suffix}`)),
+          listedMessage([first, second]));
+      }));
+
+    await check("eight parents plus a singular duplicate are accepted", () =>
+      withClient("parents-eight", {
+        [PARENTS_VARIABLE]: slots.slice(0, 8).join(";"),
+        [PARENT_VARIABLE]: slots[2].toUpperCase()
+      }, async (client) => {
+        assert.equal(await launchError(client, path.join(outside, `mineclient-eight-${suffix}`)),
+          listedMessage(slots.slice(0, 8)));
+      }));
+
+    await check("(d) empty entries are refused", async () => {
+      for (const value of [`${first};;${second}`, `${first};`, `;${first}`, ""]) {
+        await expectStartupRefused({ [PARENTS_VARIABLE]: value }, /PREPARED_ROOT_PARENTS must not contain empty entries/);
+      }
+    });
+
+    await check("(d) relative, drive-less, padded and unnormalized entries are refused", async () => {
+      for (const entry of ["relative\\runs", "F:runs", "\\rooted\\runs", `${second}\\..\\outside`,
+        `${second} `, ` ${second}`]) {
+        await expectStartupRefused({ [PARENTS_VARIABLE]: `${first};${entry}` },
+          /PREPARED_ROOT_PARENTS entry 2 must be a normalized absolute local Windows path/);
+      }
+    });
+
+    await check("(d) UNC and device entries are refused", async () => {
+      for (const entry of ["\\\\server\\share\\runs", "//server/share/runs", `\\\\?\\${first}`, `\\\\.\\${first}`]) {
+        await expectStartupRefused({ [PARENTS_VARIABLE]: `${entry};${second}` },
+          /PREPARED_ROOT_PARENTS entry 1 must be a normalized absolute local Windows path/);
+      }
+    });
+
+    await check("(d) duplicate entries are refused regardless of case or a trailing separator", async () => {
+      for (const value of [`${first};${second};${first.toUpperCase()}`, `${second};${second}\\`]) {
+        await expectStartupRefused({ [PARENTS_VARIABLE]: value }, /PREPARED_ROOT_PARENTS lists .+ more than once/);
+      }
+    });
+
+    await check("(d) nested entries are refused", async () => {
+      for (const value of [`${first};${first}\\inner`, `${first}\\inner;${first}`,
+        `${second};${path.win32.parse(second).root}`]) {
+        await expectStartupRefused({ [PARENTS_VARIABLE]: value }, /Prepared-root parents must not be nested/);
+      }
+    });
+
+    await check("(d) a singular parent nested with a list entry is refused", async () => {
+      for (const [list, single] of [[first, `${first}\\inner`], [`${first}\\inner`, first]]) {
+        await expectStartupRefused({ [PARENTS_VARIABLE]: list, [PARENT_VARIABLE]: single },
+          /Prepared-root parents must not be nested/);
+      }
+    });
+
+    await check("(d) an invalid singular parent is refused when merged", async () => {
+      await expectStartupRefused({ [PARENTS_VARIABLE]: first, [PARENT_VARIABLE]: "relative\\runs" },
+        /PREPARED_ROOT_PARENT must be a normalized absolute local Windows path/);
+    });
+
+    await check("(d) more than eight list entries are refused", async () => {
+      await expectStartupRefused({ [PARENTS_VARIABLE]: slots.join(";") },
+        /PREPARED_ROOT_PARENTS must not list more than 8 parents/);
+    });
+
+    await check("(d) more than eight merged parents are refused", async () => {
+      await expectStartupRefused({ [PARENTS_VARIABLE]: slots.slice(0, 8).join(";"), [PARENT_VARIABLE]: slots[8] },
+        /together must not configure more than 8 parents/);
+    });
+
+    await check("started servers keep stderr empty", () => {
+      for (const client of clients) {
+        assert.equal(client.stderrText, "");
+      }
+    });
+  } finally {
+    for (const client of clients) {
+      await client.end().catch(() => client.kill());
+    }
+    for (const pid of openPids) {
+      if (await processIsAlive(pid)) {
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {
+          // The test-created fixture may have exited between the liveness check and termination.
+        }
+      }
+    }
+    await safeRemoveTree(runBase, PARENTS_TEST_BASE, "mineclient-");
+    for (const namespace of namespaces) {
+      await safeRemoveTree(path.join(HERE, namespace), HERE, "self-test-");
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(`Prepared-root parent cases failed (${failures.length}):\n${failures.join("\n")}`);
+  }
+  assert.equal(cases.length, 19);
+  process.stdout.write(`PREPARED_PARENTS_TEST_OK cases=${cases.length}\n`);
 }
 
 async function runZip64DirectoryTests() {
@@ -1183,9 +1457,61 @@ function writeJson(response, status, value) {
   response.end(body);
 }
 
+// Windows variable names are case-insensitive, so an override replaces every inherited spelling.
+function mcpEnvironment(extraEnvironment) {
+  const overridden = new Set(Object.keys(extraEnvironment).map((name) => name.toUpperCase()));
+  return {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !overridden.has(name.toUpperCase()))),
+    ...extraEnvironment
+  };
+}
+
+async function expectStartupRefused(environment, pattern) {
+  const namespace = `self-test-refused-${process.pid}-${Date.now().toString(36)}-${++startupProbeCount}`;
+  const child = spawn(process.execPath, [SERVER_FILE], {
+    env: mcpEnvironment({
+      NODE_ENV: "test",
+      MINECLIENT_BRIDGE_TEST_NAMESPACE: namespace,
+      [PARENT_VARIABLE]: undefined,
+      [PARENTS_VARIABLE]: undefined,
+      ...environment
+    }),
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true
+  });
+  const stdout = [];
+  const stderr = [];
+  child.stdout.on("data", (chunk) => stdout.push(chunk));
+  child.stderr.on("data", (chunk) => stderr.push(chunk));
+  child.stdin.on("error", () => {});
+  let timer;
+  const closed = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      child.kill();
+      reject(new Error("MCP server did not exit after a refused configuration"));
+    }, 10_000);
+    child.once("error", reject);
+    child.once("close", (code) => resolve(code));
+  });
+  try {
+    child.stdin.end(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
+    const code = await closed;
+    assert.notEqual(code, 0, `MCP server must refuse to start with ${JSON.stringify(environment)}`);
+    assert.equal(Buffer.concat(stdout).toString("utf8"), "", "a refused configuration must not answer");
+    assert.match(Buffer.concat(stderr).toString("utf8"), pattern);
+    assert.equal(await exists(path.join(HERE, namespace)), false);
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+    }
+    await safeRemoveTree(path.join(HERE, namespace), HERE, "self-test-");
+  }
+}
+
 function createMcpClient(extraEnvironment) {
   const child = spawn(process.execPath, [SERVER_FILE], {
-    env: { ...process.env, ...extraEnvironment },
+    env: mcpEnvironment(extraEnvironment),
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true
   });

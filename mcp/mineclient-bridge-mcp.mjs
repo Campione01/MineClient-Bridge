@@ -18,12 +18,10 @@ const DEFAULT_PREPARED_ROOT_PARENT = path.win32.join(
   fsSync.realpathSync.native(os.tmpdir()),
   "mineclient-bridge-runs"
 );
+const MAX_PREPARED_ROOT_PARENTS = 8;
 const PREPARED_ROOT_ADAPTER = Object.freeze({
   name: "isolated-prepared-root-v1",
-  rootParent: configuredWindowsPath(
-    "MINECLIENT_BRIDGE_PREPARED_ROOT_PARENT",
-    DEFAULT_PREPARED_ROOT_PARENT
-  ),
+  rootParents: configuredPreparedRootParents(DEFAULT_PREPARED_ROOT_PARENT),
   preflightFile: "final-preflight.json",
   launcherFile: "launch.ps1",
   javaArgumentsFile: path.win32.join("launch", "java-arguments.txt")
@@ -69,7 +67,7 @@ const tools = [
       type: "object",
       properties: {
         run_id: { type: "string", description: "Prepared run identifier; it must equal the prepared root basename." },
-        prepared_root: { type: "string", description: "Absolute prepared root below D:\\Codex\\.codex\\tmp." }
+        prepared_root: { type: "string", description: "Absolute prepared root below one of the configured prepared-root parents." }
       },
       required: ["run_id", "prepared_root"],
       additionalProperties: false
@@ -977,6 +975,48 @@ function configuredWindowsPath(environmentName, fallback) {
   return value;
 }
 
+function configuredPreparedRootParents(fallback) {
+  const listName = "MINECLIENT_BRIDGE_PREPARED_ROOT_PARENTS";
+  const singleName = "MINECLIENT_BRIDGE_PREPARED_ROOT_PARENT";
+  const list = process.env[listName];
+  if (list === undefined) {
+    return Object.freeze([configuredWindowsPath(singleName, fallback)]);
+  }
+  const entries = list.split(";");
+  if (entries.length > MAX_PREPARED_ROOT_PARENTS) {
+    throw new Error(`${listName} must not list more than ${MAX_PREPARED_ROOT_PARENTS} parents`);
+  }
+  if (entries.includes("")) {
+    throw new Error(`${listName} must not contain empty entries`);
+  }
+  // A drive letter keeps the duplicate and nesting comparisons independent of the working directory.
+  const parents = entries.map((entry, index) => validateAbsoluteRoot(entry, `${listName} entry ${index + 1}`));
+  const single = process.env[singleName];
+  if (single) {
+    const parent = validateAbsoluteRoot(single, singleName);
+    if (!parents.some((other) => path.win32.relative(other, parent) === "")) {
+      parents.push(parent);
+    }
+  }
+  if (parents.length > MAX_PREPARED_ROOT_PARENTS) {
+    throw new Error(
+      `${listName} and ${singleName} together must not configure more than ${MAX_PREPARED_ROOT_PARENTS} parents`
+    );
+  }
+  for (let index = 1; index < parents.length; index++) {
+    for (const other of parents.slice(0, index)) {
+      const relative = path.win32.relative(other, parents[index]);
+      if (relative === "") {
+        throw new Error(`${listName} lists ${parents[index]} more than once`);
+      }
+      if (isStrictDescendant(relative) || isStrictDescendant(path.win32.relative(parents[index], other))) {
+        throw new Error(`Prepared-root parents must not be nested: ${other} and ${parents[index]}`);
+      }
+    }
+  }
+  return Object.freeze(parents);
+}
+
 function isProcessAlive(processId) {
   try {
     process.kill(processId, 0);
@@ -1006,20 +1046,18 @@ async function validatePreparedRoot(runId, preparedRootValue) {
     throw new Error("prepared_root basename must exactly equal run_id");
   }
 
-  await assertNormalDirectory(PREPARED_ROOT_ADAPTER.rootParent);
-  const parentReal = await fs.realpath(PREPARED_ROOT_ADAPTER.rootParent);
-  const lexicalRelative = path.win32.relative(PREPARED_ROOT_ADAPTER.rootParent, preparedRoot);
-  if (!isStrictDescendant(lexicalRelative)) {
-    throw new Error(`prepared_root must resolve below ${PREPARED_ROOT_ADAPTER.rootParent}`);
-  }
-  await assertNoReparsePath(PREPARED_ROOT_ADAPTER.rootParent, preparedRoot);
+  // Only the matched parent has to exist, so a missing parent cannot block the others.
+  const rootParent = matchPreparedRootParent(preparedRoot);
+  await assertNormalDirectory(rootParent);
+  const parentReal = await fs.realpath(rootParent);
+  await assertNoReparsePath(rootParent, preparedRoot);
   const preparedReal = await fs.realpath(preparedRoot);
   if (!sameWindowsPath(preparedRoot, preparedReal)) {
     throw new Error("prepared_root must not traverse a reparse point");
   }
   const realRelative = path.win32.relative(parentReal, preparedReal);
   if (!isStrictDescendant(realRelative)) {
-    throw new Error(`prepared_root must resolve below ${PREPARED_ROOT_ADAPTER.rootParent}`);
+    throw new Error(`prepared_root must resolve below ${rootParent}`);
   }
   await assertNoReparseTree(preparedRoot);
 
@@ -1049,6 +1087,17 @@ async function validatePreparedRoot(runId, preparedRootValue) {
   await assertPreparedInputIsolationJar(path.join(runtimeRoot, "mods"));
   const evidenceRoot = path.join(runtimeRoot, "captures");
   return { runId, preparedRoot, desktopName, runtimeRoot, evidenceRoot, launchScript };
+}
+
+function matchPreparedRootParent(preparedRoot) {
+  const parents = PREPARED_ROOT_ADAPTER.rootParents;
+  const matches = parents.filter((parent) => isStrictDescendant(path.win32.relative(parent, preparedRoot)));
+  if (matches.length !== 1) {
+    const allowed = parents.length === 1 ? parents[0] :
+      `one of the configured prepared-root parents: ${parents.join("; ")}`;
+    throw new Error(`prepared_root must resolve below ${allowed}`);
+  }
+  return matches[0];
 }
 
 async function assertNoReparsePath(parent, target) {

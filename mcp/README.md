@@ -23,12 +23,25 @@ args = ['<absolute-path-to-repository>\mcp\mineclient-bridge-mcp.mjs']
 startup_timeout_sec = 120
 
 [mcp_servers.mineclient_bridge.env]
+MINECLIENT_BRIDGE_PREPARED_ROOT_PARENTS = '<absolute-parent-for-prepared-runs>;<another-absolute-parent>'
 MINECLIENT_BRIDGE_PREPARED_ROOT_PARENT = '<absolute-parent-for-prepared-runs>'
 MINECLIENT_BRIDGE_STATE_DIR = '<private-absolute-session-state-directory>'
 MINECLIENT_BRIDGE_POWERSHELL = '<absolute-path-to-pwsh.exe-or-powershell.exe>'
 ```
 
 Restart Codex after changing MCP configuration.
+
+### Prepared-root parents
+
+`minecraft_client_launch` accepts a prepared root only when it lies strictly below a configured prepared-root parent. Set either variable or both:
+
+- `MINECLIENT_BRIDGE_PREPARED_ROOT_PARENTS` lists up to eight parents separated by `;`, for example `F:\client-roots;E:\client-roots`.
+- `MINECLIENT_BRIDGE_PREPARED_ROOT_PARENT` names one parent. When the list is also set, this parent joins it, and a parent named in both is used once. On its own it behaves as in 1.1.8.
+- With neither set, the parent is `mineclient-bridge-runs` in the user's temporary directory.
+
+Each parent in the list, and the single parent when the list is also set, must be a normalized absolute path that starts with a drive letter, so UNC and device paths are refused. The server does not start when the list has an empty entry, names a parent twice (ignoring case), contains parents nested in one another, or configures more than eight parents in total.
+
+A launch uses the one parent that the prepared root lies below and applies the same checks to it as before: the parent must be an existing normal directory, the real path of the root must stay below the parent, and no reparse point may appear between the parent and the root or anywhere inside the root. Only that parent has to exist, so a configured parent on a missing folder or drive does not stop roots under the others. A root below none of the parents is refused, and the message lists the configured parents.
 
 PowerShell 7 (`pwsh.exe`) is recommended when a prepared launcher references non-ASCII paths. Windows PowerShell 5.1 remains usable for ASCII-only launch inputs.
 
@@ -58,7 +71,7 @@ Production descriptors are stored outside the repository. They contain the sessi
 npm test
 ```
 
-The self-test covers all seven tools, launch and registration identity, PNG transport, bounded queries and inputs including commands and raw keys, release-before-close behavior, exact PID exit, and secret redaction. It also checks the JAR directory reader against ordinary, ZIP64 and malformed archives; `node self-test.mjs --zip64-directory-only` runs just those cases.
+The self-test covers all seven tools, launch and registration identity, PNG transport, bounded queries and inputs including commands and raw keys, release-before-close behavior, exact PID exit, and secret redaction. It also checks the JAR directory reader against ordinary, ZIP64 and malformed archives; `node self-test.mjs --zip64-directory-only` runs just those cases. The prepared-root parent cases cover launching under a second parent, refusals outside every parent, a missing parent, merging the two variables and every refused configuration; `node self-test.mjs --prepared-root-parents-only` runs just those cases.
 
 The transport gate also covers initialize/tools/list over real stdio, clean output,
 fragmented UTF-8, coalesced requests, CRLF, malformed JSON and complete/incomplete
