@@ -199,6 +199,8 @@ let inputBuffer = Buffer.alloc(0);
 let requestQueue = Promise.resolve();
 let shutdownPromise = null;
 const knownSecrets = new Set();
+// Sessions this server sent input to. Other servers share the descriptor folder and hold keys in the other sessions.
+const inputRunIds = new Set();
 
 process.stdin.on("data", (chunk) => {
   inputBuffer = Buffer.concat([inputBuffer, chunk]);
@@ -558,6 +560,7 @@ async function clientInput(args) {
     result = await requestJson(descriptor, "POST", "/control/release-all", undefined);
   } else {
     assertInputIsolation(descriptor, status);
+    inputRunIds.add(descriptor.run_id);
     result = await requestJson(descriptor, "POST", parsed.endpoint, parsed.body);
   }
 
@@ -1914,15 +1917,10 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function releaseRegisteredSessions() {
-  let descriptors;
-  try {
-    descriptors = await listDescriptors();
-  } catch {
-    return;
-  }
-  await Promise.allSettled(descriptors.map(async (descriptor) => {
+async function releaseOwnInput() {
+  await Promise.allSettled([...inputRunIds].map(async (runId) => {
     try {
+      const descriptor = await readDescriptor(runId);
       await revalidateSession(descriptor, 1500);
       await requestJson(descriptor, "POST", "/control/release-all", undefined, 1500);
     } catch {
@@ -1937,7 +1935,7 @@ async function shutdown(exitCode, forceExit) {
   }
   shutdownPromise = (async () => {
     await requestQueue.catch(() => {});
-    await releaseRegisteredSessions();
+    await releaseOwnInput();
     process.exitCode = exitCode;
     if (forceExit) {
       process.stdout.end(() => process.exit(exitCode));

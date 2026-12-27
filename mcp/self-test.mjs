@@ -603,11 +603,28 @@ async function runSelfTest() {
     allToolResponses.push(exitRegistered);
     assert.equal(textPayload(exitRegistered).registered, true);
 
+    const bystander = createMcpClient({ NODE_ENV: "test", MINECLIENT_BRIDGE_TEST_NAMESPACE: namespace });
+    try {
+      assert.equal((await bystander.callTool("minecraft_client_status", { run_id: exitRun })).isError, false);
+    } finally {
+      await bystander.end();
+    }
+    assert.equal(
+      manualBridge.requests.some((entry) => entry.path === "/control/release-all"),
+      false,
+      "a server that sent no input must not release keys another server holds"
+    );
+
+    const held = await client.callTool("minecraft_client_input", {
+      run_id: exitRun, kind: "key", mapping: "key.forward", action: "press"
+    });
+    allToolResponses.push(held);
+    assert.equal(textPayload(held).accepted, true);
     await client.end();
     client = null;
     assert(
       manualBridge.requests.some((entry) => entry.path === "/control/release-all"),
-      "server exit must best-effort release registered reachable sessions"
+      "server exit must release the input it sent"
     );
 
     for (const response of allToolResponses) {
